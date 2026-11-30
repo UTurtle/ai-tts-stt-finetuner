@@ -1,0 +1,24 @@
+[project]
+name = "ai-tts-stt-finetuner"
+version = "0.1.0"
+description = "Clean local TTS (Qwen3-TTS 0.6B/1.7B distillation with Fish Speech S2 Pro bridge) and STT (Qwen3-ASR / Whisper LoRA) fine-tuning toolkit."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "torchaudio>=2.5.0",
+    "transformers==4.57.3",
+    "peft>=0.15.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.0",
+    "numpy",
+    "soundfile",
+    "librosa",
+    "sherpa-onnx",
+]
+
+[project.optional-dependencies]
+stt-whisper = [
+    "faster-whisper",
+    "ctranslate2",
+]
