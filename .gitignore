@@ -8,6 +8,7 @@ venv/
 *.log
 *.wav
 *.mp3
+!docs/samples/**/*.mp3
 *.flac
 *.ogg
 *.npy

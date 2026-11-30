@@ -1,9 +1,8 @@
-"""Benchmark held-out Korean synthesis across Teacher, Pretrained 0.6B/1.7B, and Fine-tuned 0.6B/1.7B."""
+"""Benchmark held-out synthesis (Korean or English) across Teacher, Pretrained 0.6B/1.7B, and Fine-tuned 0.6B/1.7B."""
 import argparse
 import gc
 import hashlib
 import json
-import subprocess
 import time
 from pathlib import Path
 import librosa
@@ -13,9 +12,16 @@ import soundfile as sf
 import torch
 from qwen_tts import Qwen3TTSModel
 
-from tts.asr_check import edit_distance, norm_ko
-from tts.corpus_ko import CORPUS
+from tts.asr_check import build_transcriber, score_pair
 from tts.train_qwen_tts import install_voice_row
+
+
+def load_corpus(lang: str):
+    if lang == "en":
+        from tts.corpus_en import CORPUS
+    else:
+        from tts.corpus_ko import CORPUS
+    return CORPUS
 
 
 def run_qwen_variant(
@@ -26,6 +32,7 @@ def run_qwen_variant(
     is_before: bool,
     speaker: str,
     voice_slot: int,
+    lang: str,
     test_cases: list[dict],
 ):
     out_dir = root / "benchmark" / variant
@@ -46,9 +53,10 @@ def run_qwen_variant(
         install_voice_row(qwen.model.talker.get_input_embeddings(), voice_slot, emb)
     load_seconds = time.perf_counter() - t_load
 
+    warmup_text = "Hello, whenever you are ready we can get started." if lang == "en" else "안녕하세요, 준비가 되면 바로 시작할게요."
     with torch.inference_mode():
         qwen.generate_custom_voice(
-            text="안녕하세요, 준비가 되면 바로 시작할게요.",
+            text=warmup_text,
             speaker=speaker,
             language="Auto",
             non_streaming_mode=True,
@@ -118,31 +126,17 @@ def run_qwen_variant(
     return rows, summary
 
 
-def score_asr(all_rows: list[dict], asr_url: str, asr_model: str):
+def score_asr(all_rows: list[dict], asr_url: str | None, asr_model_path: str | None, asr_model_name: str, lang: str):
+    transcribe = build_transcriber(asr_url, asr_model_path, asr_model_name, lang)
     for row in all_rows:
-        out = subprocess.check_output(
-            [
-                "curl",
-                "-sS",
-                asr_url,
-                "-F",
-                f"file=@{row['audio']};type=audio/wav",
-                "-F",
-                f"model={asr_model}",
-                "-F",
-                "language=ko",
-            ],
-            text=True,
-        )
-        hyp = json.loads(out).get("text", "")
-        t_norm = norm_ko(row["text"])
-        h_norm = norm_ko(hyp)
-        dist = edit_distance(t_norm, h_norm)
+        hyp = transcribe(row["audio"])
+        sc = score_pair(row["text"], hyp, lang)
         row["asr_hypothesis"] = hyp
-        row["char_errors"] = dist
-        row["target_chars"] = len(t_norm)
-        row["cer"] = round(dist / max(len(t_norm), 1), 5)
-        row["exact_match"] = dist == 0
+        row["char_errors"] = sc["errors"]
+        row["target_chars"] = sc["target_units"]
+        row["metric"] = sc["metric"]
+        row["cer"] = sc["error_rate"]
+        row["exact_match"] = sc["errors"] == 0
 
 
 def score_speaker(root: Path, speaker: str, wespeaker_model: Path, all_rows: list[dict]):
@@ -175,18 +169,21 @@ def score_speaker(root: Path, speaker: str, wespeaker_model: Path, all_rows: lis
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--lang", choices=["ko", "en"], default="ko")
     parser.add_argument("--speaker", default="miku")
     parser.add_argument("--voice-slot", type=int, default=3000)
     parser.add_argument("--pretrained-06b", type=Path, required=True)
     parser.add_argument("--pretrained-17b", type=Path, required=True)
     parser.add_argument("--wespeaker-model", type=Path, required=True)
     parser.add_argument("--asr-url", default="http://127.0.0.1:12395/v1/audio/transcriptions")
-    parser.add_argument("--asr-model", default="Qwen/Qwen3-ASR-1.7B")
+    parser.add_argument("--asr-model-path", default=None, help="Optional local Qwen3-ASR path for in-process GPU ASR")
+    parser.add_argument("--asr-model-name", default="Qwen/Qwen3-ASR-1.7B")
     args = parser.parse_args()
 
+    corpus = load_corpus(args.lang)
     bench_dir = args.root / "benchmark"
     bench_dir.mkdir(parents=True, exist_ok=True)
-    test_cases = [{"id": cid, "style": style, "text": text} for cid, split, style, _, text in CORPUS if split == "test"]
+    test_cases = [{"id": cid, "style": style, "text": text} for cid, split, style, _, text in corpus if split == "test"]
     teacher_manifest = {
         r["id"]: r for r in json.loads((args.root / "teacher-manifest.json").read_text(encoding="utf-8"))
     }
@@ -207,8 +204,8 @@ def main():
                 "duration": tm["duration"],
                 "elapsed_seconds": tm["gen_seconds"],
                 "rtf": tm["rtf"],
-                "peak_allocated_gib": 15.07,
-                "peak_reserved_gib": 15.07,
+                "peak_allocated_gib": 14.9,
+                "peak_reserved_gib": 14.9,
             }
         )
     all_rows.extend(teacher_rows)
@@ -216,8 +213,8 @@ def main():
         "variant": "teacher_fish_s2",
         "aggregate_rtf": round(sum(r["elapsed_seconds"] for r in teacher_rows) / sum(r["duration"] for r in teacher_rows), 3),
         "mean_latency_s": round(sum(r["elapsed_seconds"] for r in teacher_rows) / len(teacher_rows), 3),
-        "max_peak_allocated_gib": 15.07,
-        "max_peak_reserved_gib": 15.07,
+        "max_peak_allocated_gib": 14.9,
+        "max_peak_reserved_gib": 14.9,
     }
 
     for variant, size, pretrained_path, is_before in [
@@ -227,12 +224,12 @@ def main():
         ("1.7b_after", "1.7b", args.pretrained_17b, False),
     ]:
         rows, timing = run_qwen_variant(
-            args.root, variant, size, pretrained_path, is_before, args.speaker, args.voice_slot, test_cases
+            args.root, variant, size, pretrained_path, is_before, args.speaker, args.voice_slot, args.lang, test_cases
         )
         all_rows.extend(rows)
         timings[variant] = timing
 
-    score_asr(all_rows, args.asr_url, args.asr_model)
+    score_asr(all_rows, args.asr_url, args.asr_model_path, args.asr_model_name, args.lang)
     score_speaker(args.root, args.speaker, args.wespeaker_model, all_rows)
 
     variant_order = ["teacher_fish_s2", "0.6b_before", "0.6b_after", "1.7b_before", "1.7b_after"]
@@ -240,23 +237,34 @@ def main():
     for v in variant_order:
         v_rows = [r for r in all_rows if r["variant"] == v]
         total_err = sum(r["char_errors"] for r in v_rows)
-        total_chars = sum(r["target_chars"] for r in v_rows)
+        total_units = sum(r["target_chars"] for r in v_rows)
         exact = sum(1 for r in v_rows if r["exact_match"])
+        clean = [r for r in v_rows if r["duration"] <= 12.0]
+        eos_miss = len(v_rows) - len(clean)
+        clean_rtf = sum(r["elapsed_seconds"] for r in clean) / max(sum(r["duration"] for r in clean), 1e-6) if clean else 0.0
+        clean_lat = sum(r["elapsed_seconds"] for r in clean) / len(clean) if clean else 0.0
         table.append(
             {
                 "variant": v,
+                "metric": v_rows[0]["metric"],
                 "exact_matches": f"{exact}/{len(v_rows)}",
-                "char_errors": f"{total_err}/{total_chars}",
-                "cer_pct": round(100.0 * total_err / max(total_chars, 1), 2),
+                "errors": f"{total_err}/{total_units}",
+                "error_rate_pct": round(100.0 * total_err / max(total_units, 1), 2),
                 "mean_source_ref_cosine": round(sum(r["source_ref_cosine"] for r in v_rows) / len(v_rows), 4),
                 "mean_teacher_cosine": round(sum(r["teacher_cosine"] for r in v_rows) / len(v_rows), 4),
+                "eos_misses": f"{eos_miss}/{len(v_rows)}",
                 "aggregate_rtf": timings[v]["aggregate_rtf"],
+                "clean_rtf": round(clean_rtf, 3),
                 "mean_latency_s": timings[v]["mean_latency_s"],
+                "clean_mean_latency_s": round(clean_lat, 3),
                 "peak_vram_gib": timings[v]["max_peak_reserved_gib"],
             }
         )
 
     full_summary = {
+        "lang": args.lang,
+        "speaker": args.speaker,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "unknown",
         "dataset": json.loads((args.root / "dataset-summary.json").read_text(encoding="utf-8")),
         "training": {
             "0.6b": json.loads((args.root / "training-0.6b" / "receipt.json").read_text(encoding="utf-8")),

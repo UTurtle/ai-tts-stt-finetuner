@@ -1,4 +1,4 @@
-"""Resumable Fish Speech S2 Pro offline teacher generator with cross-lingual bridge & multi-seed retry."""
+"""Resumable Fish Speech S2 Pro offline teacher generator (Korean or English, bridge + multi-seed retry)."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,6 @@ import soundfile as sf
 import torch
 import torchaudio
 
-from tts.corpus_ko import CORPUS
 from fish_speech.models.text2semantic.inference import (
     DualARTransformer,
     decode_one_token_ar,
@@ -17,6 +16,14 @@ from fish_speech.models.text2semantic.inference import (
     generate_long,
     load_codec_model,
 )
+
+
+def load_corpus(lang: str):
+    if lang == "en":
+        from tts.corpus_en import CORPUS
+    else:
+        from tts.corpus_ko import CORPUS
+    return CORPUS
 
 
 @torch.inference_mode()
@@ -30,8 +37,9 @@ def main():
         required=True,
         help="JSON list of reference clips: [{'id': ..., 'audio': '/path/to.wav', 'text': '...'}]",
     )
+    parser.add_argument("--lang", choices=["ko", "en"], default="ko")
     parser.add_argument("--ref-ids", nargs="*", default=None, help="Optional subset of reference IDs to use")
-    parser.add_argument("--mode", default="ko-bridge", choices=["jp-direct", "ko-bridge"])
+    parser.add_argument("--mode", default="direct", choices=["direct", "jp-direct", "ko-bridge"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--top-p", type=float, default=None)
@@ -39,6 +47,7 @@ def main():
     parser.add_argument("--drop-tag-on-retry", action="store_true", help="Fallback to plain tag on retry")
     args = parser.parse_args()
 
+    corpus = load_corpus(args.lang)
     torch.set_num_threads(4)
     args.root.mkdir(parents=True, exist_ok=True)
     wav_dir = args.root / "teacher_wavs"
@@ -58,7 +67,7 @@ def main():
                 accepted_ids.add(row["id"])
 
     todo = []
-    for cid, split, style, tag, text in CORPUS:
+    for cid, split, style, tag, text in corpus:
         if args.retry_failed:
             if cid in accepted_ids:
                 continue
@@ -80,9 +89,9 @@ def main():
     else:
         refs = all_refs
 
-    gen_temp = args.temperature if args.temperature is not None else (0.75 if args.mode == "ko-bridge" else 1.0)
-    gen_top_p = args.top_p if args.top_p is not None else (0.8 if args.mode == "ko-bridge" else 0.9)
-    print(f"Generating {len(todo)} clips (mode={args.mode}, seed={args.seed}, retry_failed={args.retry_failed})", flush=True)
+    gen_temp = args.temperature if args.temperature is not None else (0.75 if args.mode in ("direct", "ko-bridge") else 1.0)
+    gen_top_p = args.top_p if args.top_p is not None else (0.8 if args.mode in ("direct", "ko-bridge") else 0.9)
+    print(f"Generating {len(todo)} clips (lang={args.lang}, mode={args.mode}, seed={args.seed}, retry_failed={args.retry_failed})", flush=True)
 
     t0 = time.perf_counter()
     codec = load_codec_model(args.weights / "codec.pth", "cuda", torch.bfloat16)
@@ -159,6 +168,7 @@ def main():
             "tag": tag,
             "text": text,
             "audio": str(out_path),
+            "lang": args.lang,
             "reference_mode": args.mode,
             "references": ref_ids,
             "seed": args.seed,
@@ -170,7 +180,7 @@ def main():
             "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
         }
         existing[cid] = item
-        ordered = [existing[r[0]] for r in CORPUS if r[0] in existing]
+        ordered = [existing[r[0]] for r in corpus if r[0] in existing]
         manifest_path.write_text(json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[{idx}/{len(todo)}] {cid} ({split}/{style}) dur={duration:.2f}s gen={gen_sec:.2f}s", flush=True)
 
